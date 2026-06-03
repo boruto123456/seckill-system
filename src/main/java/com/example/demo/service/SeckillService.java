@@ -6,10 +6,12 @@ import com.example.demo.entity.Product;
 import com.example.demo.util.RateLimiterUtil;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Collections;
 import java.util.UUID;
 
 import static com.example.demo.config.RabbitMQConfig.EXCHANGE_NAME;
@@ -40,67 +42,71 @@ public class SeckillService {
         String stockKey = STOCK_PREFIX + productId;
         String lockKey = LOCK_PREFIX + userId + ":" + productId;
 
-        String key = "user:" + userId;
-        if (!rateLimiterUtil.isAllowed(key)) {
-            return Result.fail("操作太频繁，请稍后再试");
+        if (!rateLimiterUtil.tryAcquire("seckill")) {
+            return Result.fail("系统繁忙，请稍后再试");
         }
-
-        Product product = productService.getById(productId);
-        if (product == null) {
-            return Result.fail("商品不存在");
-        }
-
-        if (product.getStartTime() != null && LocalDateTime.now().isBefore(product.getStartTime())) {
-            return Result.fail("秒杀尚未开始");
-        }
-        if (product.getEndTime() != null && LocalDateTime.now().isAfter(product.getEndTime())) {
-            return Result.fail("秒杀已结束");
-        }
-
-        Object stockObj = redisTemplate.opsForValue().get(stockKey);
-        if (stockObj == null) {
-            redisTemplate.opsForValue().set(stockKey, product.getStock());
-            stockObj = product.getStock();
-        }
-
-        int stock = Integer.parseInt(stockObj.toString());
-        if (stock <= 0) {
-            return Result.fail("库存不足，已售罄");
-        }
-
-        String lockValue = UUID.randomUUID().toString();
-        Boolean locked = redisTemplate.opsForValue()
-                .setIfAbsent(lockKey, lockValue, Duration.ofSeconds(5));
-        if (Boolean.FALSE.equals(locked)) {
-            return Result.fail("请勿重复下单");
-        }
-
         try {
-            stock = Integer.parseInt(redisTemplate.opsForValue().get(stockKey).toString());
+            Product product = productService.getById(productId);
+            if (product == null) {
+                return Result.fail("商品不存在");
+            }
+
+            if (product.getStartTime() != null && LocalDateTime.now().isBefore(product.getStartTime())) {
+                return Result.fail("秒杀尚未开始");
+            }
+            if (product.getEndTime() != null && LocalDateTime.now().isAfter(product.getEndTime())) {
+                return Result.fail("秒杀已结束");
+            }
+
+            Object stockObj = redisTemplate.opsForValue().get(stockKey);
+            if (stockObj == null) {
+                redisTemplate.opsForValue().set(stockKey, product.getStock());
+                stockObj = product.getStock();
+            }
+
+            int stock = Integer.parseInt(stockObj.toString());
             if (stock <= 0) {
                 return Result.fail("库存不足，已售罄");
             }
 
-            redisTemplate.opsForValue().decrement(stockKey);
-
-            SeckillOrderDTO orderDTO = new SeckillOrderDTO();
-            orderDTO.setUserId(userId);
-            orderDTO.setProductId(productId);
-            orderDTO.setCreateTime(LocalDateTime.now());
+            String lockValue = UUID.randomUUID().toString();
+            Boolean locked = redisTemplate.opsForValue()
+                    .setIfAbsent(lockKey, lockValue, Duration.ofSeconds(5));
+            if (Boolean.FALSE.equals(locked)) {
+                return Result.fail("请勿重复下单");
+            }
 
             try {
-                rabbitTemplate.convertAndSend(EXCHANGE_NAME, ROUTING_KEY, orderDTO);
-            } catch (Exception e) {
-                redisTemplate.opsForValue().increment(stockKey);
-                throw new RuntimeException("系统繁忙，请稍后再试", e);
+                stock = Integer.parseInt(redisTemplate.opsForValue().get(stockKey).toString());
+                if (stock <= 0) {
+                    return Result.fail("库存不足，已售罄");
+                }
+
+                redisTemplate.opsForValue().decrement(stockKey);
+
+                SeckillOrderDTO orderDTO = new SeckillOrderDTO();
+                orderDTO.setUserId(userId);
+                orderDTO.setProductId(productId);
+                orderDTO.setCreateTime(LocalDateTime.now());
+
+                try {
+                    rabbitTemplate.convertAndSend(EXCHANGE_NAME, ROUTING_KEY, orderDTO);
+                } catch (Exception e) {
+                    redisTemplate.opsForValue().increment(stockKey);
+                    throw new RuntimeException("系统繁忙，请稍后再试", e);
+                }
+
+                return Result.ok("秒杀成功");
+
+            } finally {
+                String script = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+                redisTemplate.execute(
+                        new DefaultRedisScript<>(script, Long.class),
+                        Collections.singletonList(lockKey),
+                        lockValue);
             }
-
-            return Result.ok("秒杀成功");
-
         } finally {
-            if (lockValue.equals(redisTemplate.opsForValue().get(lockKey))) {
-                redisTemplate.delete(lockKey);
-            }
+            rateLimiterUtil.release("seckill");
         }
     }
 }
